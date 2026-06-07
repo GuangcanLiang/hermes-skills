@@ -1,0 +1,125 @@
+diff --git a/tools/tts_tool.py b/tools/tts_tool.py
+index cab2cc584..8fd393658 100644
+--- a/tools/tts_tool.py
++++ b/tools/tts_tool.py
+@@ -167,6 +167,16 @@ def _import_piper():
+ # ===========================================================================
+ DEFAULT_PROVIDER = "edge"
+ DEFAULT_EDGE_VOICE = "en-US-AriaNeural"
++
++# Language-aware voice map for Edge TTS.
++# When the input text contains characters from a script listed here,
++# the corresponding voice is auto-selected so voice matches language.
++# Keys are regex patterns matching script ranges; values are voice names.
++EDGE_LANG_VOICE_MAP: list[tuple[str, str]] = [
++    (r"[\u4e00-\u9fff\u3400-\u4dbf]", "zh-CN-XiaoxiaoNeural"),  # CJK Unified
++    (r"[\u3040-\u309f\u30a0-\u30ff]", "ja-JP-NanamiNeural"),     # Japanese
++    (r"[\uac00-\ud7af]", "ko-KR-SunHiNeural"),                   # Korean
++]
+ DEFAULT_ELEVENLABS_VOICE_ID = "pNInz6obpgDQGcFmaJgB"  # Adam
+ DEFAULT_ELEVENLABS_MODEL_ID = "eleven_multilingual_v2"
+ DEFAULT_ELEVENLABS_STREAMING_MODEL_ID = "eleven_flash_v2_5"
+@@ -905,6 +915,12 @@ async def _generate_edge_tts(text: str, output_path: str, tts_config: Dict[str,
+     """
+     Generate audio using Edge TTS.
+ 
++    Auto-detects the text's language and selects an appropriate voice:
++    - Chinese text → zh-CN-XiaoxiaoNeural
++    - Japanese text → ja-JP-NanamiNeural
++    - Korean text → ko-KR-SunHiNeural
++    - Otherwise → configured voice or DEFAULT_EDGE_VOICE
++
+     Args:
+         text: Text to convert.
+         output_path: Where to save the MP3 file.
+@@ -915,9 +931,20 @@ async def _generate_edge_tts(text: str, output_path: str, tts_config: Dict[str,
+     """
+     _edge_tts = _import_edge_tts()
+     edge_config = tts_config.get("edge", {})
+-    voice = edge_config.get("voice", DEFAULT_EDGE_VOICE)
++    configured_voice = edge_config.get("voice")
+     speed = float(edge_config.get("speed", tts_config.get("speed", 1.0)))
+ 
++    # Auto-detect language from text content, with the configured voice
++    # as the preferred English voice. For non-English text, auto-select a
++    # matching voice so the user doesn't have to switch manually.
++    voice = None
++    for pattern, lang_voice in EDGE_LANG_VOICE_MAP:
++        if re.search(pattern, text):
++            voice = lang_voice
++            break
++    if not voice:
++        voice = configured_voice if configured_voice else DEFAULT_EDGE_VOICE
++
+     kwargs = {"voice": voice}
+     if speed != 1.0:
+         pct = round((speed - 1.0) * 100)
+@@ -2039,13 +2066,16 @@ def text_to_speech_tool(
+             _generate_piper_tts(text, file_str, tts_config)
+ 
+         else:
+-            # Default: Edge TTS (free), with NeuTTS as local fallback
++            # Default: Edge TTS (free, no API key), with OpenAI as paid fallback.
++            # The auto-detection in _generate_edge_tts handles language-to-voice
++            # matching (Chinese → zh voice, English → configured voice, etc.).
+             edge_available = True
+             try:
+                 _import_edge_tts()
+             except ImportError:
+                 edge_available = False
+ 
++            edge_failed = True
+             if edge_available:
+                 logger.info("Generating speech with Edge TTS...")
+                 try:
+@@ -2054,18 +2084,39 @@ def text_to_speech_tool(
+                         pool.submit(
+                             lambda: asyncio.run(_generate_edge_tts(text, file_str, tts_config))
+                         ).result(timeout=60)
++                    edge_failed = False
+                 except RuntimeError:
+-                    asyncio.run(_generate_edge_tts(text, file_str, tts_config))
+-            elif _check_neutts_available():
+-                logger.info("Edge TTS not available, falling back to NeuTTS (local)...")
+-                provider = "neutts"
+-                _generate_neutts(text, file_str, tts_config)
+-            else:
+-                return json.dumps({
+-                    "success": False,
+-                    "error": "No TTS provider available. Install edge-tts (pip install edge-tts) "
+-                             "or set up NeuTTS for local synthesis."
+-                }, ensure_ascii=False)
++                    try:
++                        asyncio.run(_generate_edge_tts(text, file_str, tts_config))
++                        edge_failed = False
++                    except Exception as e:
++                        logger.warning("Edge TTS failed (%s), attempting OpenAI fallback...", e)
++                except Exception as e:
++                    logger.warning("Edge TTS failed (%s), attempting OpenAI fallback...", e)
++
++            if edge_failed:
++                # Fallback: OpenAI TTS (needs OPENAI_API_KEY)
++                try:
++                    _import_openai_client()
++                except ImportError:
++                    return json.dumps({
++                        "success": False,
++                        "error": "Edge TTS failed and OpenAI provider not installed. "
++                                 "Run: pip install openai",
++                    }, ensure_ascii=False)
++                if _has_openai_audio_backend():
++                    logger.info("Edge TTS unavailable, falling back to OpenAI TTS...")
++                    provider = "openai"
++                    _generate_openai_tts(text, file_str, tts_config)
++                else:
++                    return json.dumps({
++                        "success": False,
++                        "error": (
++                            "No TTS provider available. Edge TTS failed to generate "
++                            "audio, and OpenAI TTS is not configured. "
++                            "Set OPENAI_API_KEY in your .env."
++                        ),
++                    }, ensure_ascii=False)
+ 
+         # Check the file was actually created
+         if not os.path.exists(file_str) or os.path.getsize(file_str) == 0:
